@@ -79,15 +79,53 @@ def variants(path: str) -> list[str]:
 
 
 def history(branch: str, *targets: str) -> list[tuple[str, str, str]]:
-    """(commit, in-force day, author) for every commit touching any of the paths, newest first."""
+    """(commit, in-force day, author) for every commit touching any of the paths, newest first. A day given by a later
+    `Redates:` line (redates()) replaces the commit's own In-force, or dates a commit that has none."""
     out = git('log', '--no-merges', '--format=%H%x09%(trailers:key=In-force,valueonly,separator=)%x09%an', branch,
               '--', *targets)
+    red = redates(branch)
     rows = []
     for line in out.splitlines():
         h, d, a = (line.split('\t') + ['', ''])[:3]
-        if d.strip():
-            rows.append((h, d.strip(), a))
+        d = redated(red, h) or d.strip()
+        if d:
+            rows.append((h, d, a))
     return rows
+
+
+# `Redates: <commit> <YYYY-MM-DD>` (corpus standard; global-law tools/law.py reads it the same way): an append-only
+# repository corrects or supplies a version's in-force day with a later commit by the maintainer, Lexifina, one line
+# per version, naming the commit in full or by a prefix of 7 or more. The latest such line wins. `Redates: <commit>
+# enacted <day>` (the day the law was made) and `Redates: <commit> no-date` change no in-force day and are not read.
+REDATES = re.compile(r'^Redates:\s*([0-9a-f]{7,40})\s+(\d{4}-\d{2}-\d{2})\s*$', re.M)
+_REDATES: dict = {}
+
+
+def redates(ref: str) -> dict:
+    """{commit or prefix: day} from the Redates: lines of Lexifina's commits on ref, read from git's trailer block."""
+    if ref not in _REDATES:
+        try:
+            out = git('log', '--no-merges', '--reverse', '--fixed-strings', '--grep=Redates:', '--author=Lexifina',
+                      '--format=%x1d%an%x1f%(trailers:only,unfold)', ref)
+        except subprocess.CalledProcessError:
+            out = ''
+        red = {}
+        for rec in out.split('\x1d')[1:]:
+            author, _, block = rec.partition('\x1f')
+            if author == 'Lexifina':
+                for target, day in REDATES.findall(block):
+                    red[target] = day
+        _REDATES[ref] = red
+    return _REDATES[ref]
+
+
+def redated(red: dict, commit: str) -> str | None:
+    """The day a Redates: line gives `commit`, or None."""
+    if not red:
+        return None
+    if commit in red:
+        return red[commit]
+    return next((d for k, d in red.items() if len(k) < 40 and commit.startswith(k)), None)
 
 
 def commit_on(day: str, target: str) -> tuple[str, str, str] | None:
